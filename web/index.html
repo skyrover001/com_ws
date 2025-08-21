@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebShell Terminal - skyrover001</title>
+    <link rel="stylesheet" href="https://unpkg.com/xterm@5.3.0/css/xterm.css">
+    <style>
+        body {
+            margin: 0;
+            background: #0a0a0a;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+            color: #00ff88;
+        }
+        
+        .header {
+            background: rgba(0, 0, 0, 0.9);
+            padding: 15px 20px;
+            border-bottom: 2px solid #00ff88;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .title {
+            color: #00ff88;
+            font-size: 18px;
+            font-weight: bold;
+        }
+        
+        .info {
+            font-size: 12px;
+            color: #888;
+        }
+        
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #fff;
+        }
+        
+        .status-dot {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+        }
+        
+        .status-dot.disconnected { background: #ff4757; }
+        .status-dot.connecting { background: #ffa502; }
+        .status-dot.connected { background: #00ff88; }
+        
+        .controls {
+            display: flex;
+            gap: 10px;
+        }
+        
+        .btn {
+            padding: 8px 16px;
+            background: #00ff88;
+            color: #000;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 12px;
+        }
+        
+        .btn:disabled {
+            background: #666;
+            color: #999;
+            cursor: not-allowed;
+        }
+        
+        .btn.danger {
+            background: #ff4757;
+            color: white;
+        }
+        
+        #terminal {
+            height: calc(100vh - 70px);
+            width: 100%;
+            padding: 20px;
+        }
+
+        .debug {
+            position: fixed;
+            bottom: 10px;
+            right: 10px;
+            background: rgba(0,0,0,0.95);
+            color: #00ff88;
+            padding: 10px;
+            font-size: 10px;
+            border-radius: 4px;
+            max-width: 600px;
+            max-height: 400px;
+            overflow-y: auto;
+            font-family: monospace;
+            border: 1px solid #00ff88;
+            white-space: pre-wrap;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div>
+            <div class="title">WebShell Terminal</div>
+            <div class="info">User: skyrover001 | Time: 2025-08-21 08:51:22 UTC</div>
+        </div>
+        <div class="status">
+            <div class="status-dot disconnected" id="statusDot"></div>
+            <span id="statusText">未连接</span>
+        </div>
+        <div class="controls">
+            <button class="btn" id="connectBtn" onclick="connect()">连接</button>
+            <button class="btn danger" id="disconnectBtn" onclick="disconnect()" disabled>断开</button>
+            <button class="btn" onclick="clearTerminal()">清屏</button>
+            <button class="btn" onclick="sendTestCommands()">测试命令</button>
+            <button class="btn" onclick="toggleDebug()">调试</button>
+        </div>
+    </div>
+    
+    <div id="terminal"></div>
+    <div id="debug" class="debug" style="display:none;"></div>
+
+    <script src="https://unpkg.com/xterm@5.3.0/lib/xterm.js"></script>
+    <script src="https://unpkg.com/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
+
+    <script>
+        let ws = null;
+        let terminal = null;
+        let fitAddon = null;
+        let debugVisible = false;
+
+        // 调试输出
+        function debugLog(msg) {
+            const debug = document.getElementById('debug');
+            const time = new Date().toISOString().slice(11, 19);
+            debug.innerHTML += `[${time}] ${msg}\n`;
+            debug.scrollTop = debug.scrollHeight;
+            console.log(`[DEBUG] ${msg}`);
+        }
+
+        // 切换调试面板
+        function toggleDebug() {
+            debugVisible = !debugVisible;
+            document.getElementById('debug').style.display = debugVisible ? 'block' : 'none';
+        }
+
+        // 清屏函数
+        function clearTerminal() {
+            if (terminal) {
+                terminal.clear();
+                debugLog('终端已清屏');
+            }
+        }
+
+        // 发送测试命令
+        function sendTestCommands() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const commands = [
+                    'ls -la',     // 列出文件详情
+                    'pwd',        // 当前目录
+                    'whoami',     // 当前用户
+                    'date'        // 当前时间
+                ];
+                
+                let index = 0;
+                function sendNextCommand() {
+                    if (index < commands.length) {
+                        const cmd = commands[index];
+                        debugLog(`发送测试命令 ${index + 1}: ${cmd}`);
+                        
+                        // 发送命令
+                        sendCommand(cmd);
+                        
+                        index++;
+                        setTimeout(sendNextCommand, 3000); // 每3秒发送一个命令
+                    }
+                }
+                sendNextCommand();
+            } else {
+                debugLog('WebSocket未连接');
+                terminal.writeln('\x1b[31m请先连接WebSocket\x1b[0m');
+            }
+        }
+
+        // 发送命令的统一函数
+        function sendCommand(command) {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const encoder = new TextEncoder();
+                
+                // 发送完整的命令行：命令 + \r\n
+                const fullCommand = command + '\r\n';
+                const bytes = encoder.encode(fullCommand);
+                ws.send(bytes);
+                
+                debugLog(`发送完整命令: "${fullCommand.replace(/\r/g, '\\r').replace(/\n/g, '\\n')}"`)
+                debugLog(`字节数组: [${Array.from(bytes).join(', ')}]`);
+            }
+        }
+
+        // 解析ANSI转义序列（用于调试显示）
+        function parseAnsiSequences(text) {
+            return text
+                .replace(/\x1b\[[0-9;]*m/g, (match) => `<ANSI:${match.slice(2, -1)}>`)
+                .replace(/\x1b\[[0-9;]*[ABCD]/g, (match) => `<CURSOR:${match}>`)
+                .replace(/\x1b\[[0-9;]*[HJK]/g, (match) => `<CLEAR:${match}>`)
+                .replace(/\r/g, '<CR>')
+                .replace(/\n/g, '<LF>');
+        }
+
+        // 初始化终端
+        function initTerminal() {
+            terminal = new Terminal({
+                cursorBlink: true,
+                fontSize: 14,
+                fontFamily: '"Fira Code", "Monaco", "Consolas", monospace',
+                theme: {
+                    background: '#0a0a0a',
+                    foreground: '#ffffff',
+                    cursor: '#00ff88',
+                    cursorAccent: '#000000',
+                    selection: '#ffffff33',
+                    black: '#000000',
+                    red: '#ff6b6b',
+                    green: '#51cf66',
+                    yellow: '#feca57',
+                    blue: '#74b9ff',
+                    magenta: '#fd79a8',
+                    cyan: '#00cec9',
+                    white: '#ffffff',
+                    brightBlack: '#666666',
+                    brightRed: '#ff7675',
+                    brightGreen: '#00ff88',
+                    brightYellow: '#fdcb6e',
+                    brightBlue: '#0984e3',
+                    brightMagenta: '#e84393',
+                    brightCyan: '#00b894',
+                    brightWhite: '#ffffff'
+                },
+                cols: 120,
+                rows: 35,
+                convertEol: true,        // 启用行尾转换
+                screenKeys: false,       // 禁用屏幕键
+                useStyle: true,          // 启用样式处理
+                cursorStyle: 'block',    // 块状光标
+                bellStyle: 'none',       // 禁用响铃
+                allowTransparency: false,
+                macOptionIsMeta: true,   // Mac选项键作为Meta
+                rightClickSelectsWord: true,
+                fastScrollModifier: 'shift'
+            });
+
+            fitAddon = new FitAddon.FitAddon();
+            terminal.loadAddon(fitAddon);
+            terminal.open(document.getElementById('terminal'));
+            fitAddon.fit();
+
+            // 处理用户输入
+            terminal.onData(data => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    const encoder = new TextEncoder();
+                    const bytes = encoder.encode(data);
+                    
+                    ws.send(bytes);
+                    debugLog(`用户输入: "${data.replace(/\r/g, '\\r').replace(/\n/g, '\\n')}" [${Array.from(bytes).join(', ')}]`);
+                } else {
+                    debugLog('WebSocket未连接，无法发送数据');
+                    terminal.write('\x1b[31m[未连接]\x1b[0m');
+                }
+            });
+
+            // 处理终端大小变化
+            terminal.onResize(({ cols, rows }) => {
+                debugLog(`终端大小变化: ${cols}x${rows}`);
+                // 可以在这里发送终端大小到服务器
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    // 发送终端大小调整序列
+                    const sizeCommand = `stty cols ${cols} rows ${rows}\r\n`;
+                    const encoder = new TextEncoder();
+                    ws.send(encoder.encode(sizeCommand));
+                }
+            });
+
+            // 窗口大小变化
+            window.addEventListener('resize', () => {
+                setTimeout(() => fitAddon.fit(), 100);
+            });
+
+            // 显示欢迎信息
+            terminal.writeln('\x1b[32m╔══════════════════════════════════════════════════════════════════════╗\x1b[0m');
+            terminal.writeln('\x1b[32m║                    WebShell Terminal v1.1                           ║\x1b[0m');
+            terminal.writeln('\x1b[32m║    User: skyrover001                                                ║\x1b[0m');
+            terminal.writeln('\x1b[32m║    Time: 2025-08-21 08:51:22 UTC                                   ║\x1b[0m');
+            terminal.writeln('\x1b[32m║    Target: 1.94.239.41:8090                                        ║\x1b[0m');
+            terminal.writeln('\x1b[32m╚══════════════════════════════════════════════════════════════════════╝\x1b[0m');
+            terminal.writeln('');
+            terminal.writeln('\x1b[36m🔧 ANSI转义序列处理已优化\x1b[0m');
+            terminal.writeln('\x1b[36m💡 支持完整的终端控制序列和颜色显示\x1b[0m');
+            terminal.writeln('');
+
+            debugLog('终端初始化完成，支持ANSI转义序列');
+        }
+
+        // 连接WebSocket
+        function connect() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                debugLog('WebSocket已连接，跳过重复连接');
+                return;
+            }
+
+            updateStatus('connecting', '正在连接...');
+            debugLog('开始连接WebSocket...');
+            terminal.writeln(`\x1b[33m[2025-08-21 08:51:22] 正在连接到 ws://1.94.239.51:8092/ws\x1b[0m`);
+
+            ws = new WebSocket('ws://1.94.239.51:8092/ws');
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                debugLog('WebSocket连接已建立');
+                updateStatus('connected', '已连接');
+                terminal.writeln(`\x1b[32m[2025-08-21 08:51:22] ✅ 连接成功!\x1b[0m`);
+                terminal.writeln(`\x1b[36m📡 TCP代理连接已建立，等待命令...\x1b[0m`);
+                document.getElementById('connectBtn').disabled = true;
+                document.getElementById('disconnectBtn').disabled = false;
+                
+                // 发送终端初始化序列
+                setTimeout(() => {
+                    debugLog('发送终端初始化序列');
+                    const encoder = new TextEncoder();
+                    
+                    // 发送终端类型和大小信息
+                    const initSequence = '\r\n';
+                    ws.send(encoder.encode(initSequence));
+                }, 500);
+            };
+
+            ws.onmessage = (event) => {
+                let data;
+                let bytes;
+                
+                if (event.data instanceof ArrayBuffer) {
+                    bytes = new Uint8Array(event.data);
+                    data = new TextDecoder('utf-8').decode(bytes);
+                } else {
+                    data = event.data;
+                    const encoder = new TextEncoder();
+                    bytes = encoder.encode(data);
+                }
+                
+                if (data && data.length > 0) {
+                    // 详细的调试信息
+                    debugLog(`接收数据 [${bytes.length}字节]:`);
+                    debugLog(`原始内容: "${data.replace(/\x1b/g, '\\x1b').replace(/\r/g, '\\r').replace(/\n/g, '\\n')}"`);
+                    debugLog(`解析后: ${parseAnsiSequences(data)}`);
+                    
+                    // 直接写入终端，让xterm.js处理所有ANSI序列
+                    terminal.write(data);
+                } else {
+                    debugLog('接收到空数据');
+                }
+            };
+
+            ws.onclose = (event) => {
+                debugLog(`WebSocket连接关闭: code=${event.code}, reason=${event.reason}`);
+                updateStatus('disconnected', '连接断开');
+                terminal.writeln(`\r\n\x1b[31m[2025-08-21 08:51:22] ❌ 连接断开 (代码: ${event.code})\x1b[0m`);
+                document.getElementById('connectBtn').disabled = false;
+                document.getElementById('disconnectBtn').disabled = true;
+            };
+
+            ws.onerror = (error) => {
+                debugLog(`WebSocket错误: ${error}`);
+                updateStatus('disconnected', '连接错误');
+                terminal.writeln(`\r\n\x1b[31m[2025-08-21 08:51:22] ❌ 连接错误\x1b[0m`);
+            };
+        }
+
+        // 断开连接
+        function disconnect() {
+            if (ws) {
+                debugLog('主动断开WebSocket连接');
+                ws.close();
+            }
+        }
+
+        // 更新连接状态
+        function updateStatus(status, text) {
+            document.getElementById('statusDot').className = `status-dot ${status}`;
+            document.getElementById('statusText').textContent = text;
+        }
+
+        // 页面加载完成后初始化
+        document.addEventListener('DOMContentLoaded', () => {
+            initTerminal();
+        });
+
+        // 页面关闭前断开连接
+        window.addEventListener('beforeunload', disconnect);
+    </script>
+</body>
+</html>
